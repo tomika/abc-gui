@@ -28,6 +28,7 @@
   --abc-score-fill: #111;
   --abc-score-stroke: #111;
   --abc-note-selected: #1659c7;
+  --abc-note-playing: #b45309;
   --abc-panel-pane-width: 336px;
   --abc-score-pane-width: 560px;
   --abc-pane-height: 360px;
@@ -77,6 +78,7 @@
    * hue-rotate(180deg)` in dark mode, the selection reads as a bright
    * blue in the rendered score. */
   --abc-note-selected: #ff8679;
+  --abc-note-playing: #b44b09;
 }
 
 .abc-gui-toolbar-host {
@@ -763,6 +765,12 @@
 .abc-gui-selected * {
   fill: var(--abc-note-selected) !important;
   stroke: var(--abc-note-selected) !important;
+}
+
+.abc-gui-score-host .abc-gui-playing,
+.abc-gui-score-host .abc-gui-playing * {
+  fill: var(--abc-note-playing) !important;
+  stroke: var(--abc-note-playing) !important;
 }
 
 /* abcjs marks slur/tie arcs as selectable SVG groups and focuses them on

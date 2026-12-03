@@ -157,7 +157,10 @@ export class AbcEditor {
         isInfoFieldEditable: (name) => !this.lockedHeaderFields.has(name as HeaderFieldTag)
       }
     );
-    this.player = new MidiPlayer();
+    this.player = new MidiPlayer(
+      (startChars) => this.score.setPlaybackPosition(startChars),
+      () => this.firePlaybackChange()
+    );
     this.headerOptions = new HeaderOptionsDialog(
       this.container, this.doc, this.strings, () => this.score.getHostHeaderOptions()
     );

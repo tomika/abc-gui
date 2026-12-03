@@ -39,6 +39,12 @@ export interface SelectionEvent {
   };
 }
 
+interface EngravedElement {
+  abcelem?: { el_type?: string; startChar?: number; endChar?: number };
+  elemset?: ArrayLike<Element | null> | null;
+  svgEl?: Element | null;
+}
+
 export class ScoreView {
   private host: HTMLElement;
   private doc: AbcDocument;
@@ -47,6 +53,8 @@ export class ScoreView {
   private renderTimer: ReturnType<typeof setTimeout> | null = null;
   private selected: { startChar: number; endChar: number } | null = null;
   private selectedClasses: string | null = null;
+  private playbackNotes: Map<number, Element[]> | null = null;
+  private playingNodes: Element[] = [];
   private lastTune: unknown = null;
   private synthOptions: SynthOptions = {};
   private warnedAboutHeader = false;
@@ -131,8 +139,34 @@ export class ScoreView {
     this.applySelectionStyle();
   }
 
+  setPlaybackPosition(startChars: readonly number[]): void {
+    for (const node of this.playingNodes) node.classList.remove("abc-gui-playing");
+    this.playingNodes = [];
+    if (startChars.length === 0) return;
+
+    if (!this.playbackNotes) {
+      this.playbackNotes = new Map();
+      for (const child of this.engravedElements()) {
+        const note = child.abcelem;
+        if (note?.el_type !== "note" || note.startChar === undefined) continue;
+        const nodes = this.playbackNotes.get(note.startChar) ?? [];
+        nodes.push(...svgNodes(child));
+        this.playbackNotes.set(note.startChar, nodes);
+      }
+    }
+
+    for (const startChar of startChars) {
+      this.playingNodes.push(...(this.playbackNotes.get(startChar) ?? []));
+    }
+    for (const node of this.playingNodes) node.classList.add("abc-gui-playing");
+    const first = this.playingNodes[0];
+    if (first) this.revealPlaybackNode(first);
+  }
+
   destroy(): void {
     if (this.renderTimer) clearTimeout(this.renderTimer);
+    this.setPlaybackPosition([]);
+    this.playbackNotes = null;
     this.host.innerHTML = "";
   }
 
@@ -152,6 +186,8 @@ export class ScoreView {
   }
 
   private render(): void {
+    this.setPlaybackPosition([]);
+    this.playbackNotes = null;
     const prevScrollTop = this.host.scrollTop;
     const prevScrollLeft = this.host.scrollLeft;
     const api = abcjs as unknown as {
@@ -236,6 +272,21 @@ export class ScoreView {
     for (const l of [...this.renderListeners]) l();
   }
 
+  private revealPlaybackNode(node: Element): void {
+    const viewport = this.host.getBoundingClientRect();
+    const bounds = node.getBoundingClientRect();
+    const top = viewport.top + this.host.clientTop;
+    const left = viewport.left + this.host.clientLeft;
+    const bottom = top + this.host.clientHeight;
+    const right = left + this.host.clientWidth;
+    if (bounds.top < top || bounds.bottom > bottom) {
+      this.host.scrollTop += (bounds.top + bounds.bottom - top - bottom) / 2;
+    }
+    if (bounds.left < left || bounds.right > right) {
+      this.host.scrollLeft += (bounds.left + bounds.right - left - right) / 2;
+    }
+  }
+
   /** Highlight the SVG group(s) that represent the selected element. */
   private applySelectionStyle(): void {
     // abcjs adds its own transient "*_selected" classes and inline
@@ -306,62 +357,48 @@ export class ScoreView {
   private highlightFromEngraver(): boolean {
     const sel = this.selected;
     if (!sel) return false;
-    const tune = this.lastTune as
-      | {
-          engraver?: {
-            staffgroups?: Array<{
-              voices?: Array<{
-                children?: Array<{
-                  abcelem?: { startChar?: number; endChar?: number };
-                  elemset?: ArrayLike<Element> | null;
-                  svgEl?: Element | null;
-                }>;
-              }>;
-            }>;
-          };
-        }
-      | null;
-    const staffgroups = tune?.engraver?.staffgroups;
-    if (!Array.isArray(staffgroups)) return false;
-
-    const { startChar, endChar } = sel;
     let found = false;
-    for (const group of staffgroups) {
-      for (const voice of group.voices ?? []) {
-        for (const child of voice.children ?? []) {
-          const ab = child.abcelem;
-          const s = ab?.startChar;
-          const e = ab?.endChar;
-          if (typeof s !== "number" || typeof e !== "number") continue;
-          // Same overlap test abcjs's own `rangeHighlight` uses, so notes,
-          // bars, rests, key signatures, time signatures, tempos etc. are
-          // all picked up.
-          const overlaps =
-            (endChar > s && startChar < e) ||
-            (endChar === startChar && endChar === e);
-          if (!overlaps) continue;
-          const set = child.elemset;
-          const setLen =
-            set && typeof set.length === "number" ? set.length : 0;
-          for (let i = 0; i < setLen; i++) {
-            const node = set![i];
-            if (node && node.classList) {
-              node.classList.add("abc-gui-selected");
-              found = true;
-            }
-          }
-          if (setLen === 0) {
-            const svgEl = child.svgEl;
-            if (svgEl && svgEl.classList) {
-              svgEl.classList.add("abc-gui-selected");
-              found = true;
-            }
-          }
+    for (const child of this.engravedElements()) {
+      const start = child.abcelem?.startChar;
+      const end = child.abcelem?.endChar;
+      if (typeof start !== "number" || typeof end !== "number") continue;
+      // Same overlap test abcjs's rangeHighlight uses, including empty ranges.
+      if ((sel.endChar > start && sel.startChar < end) ||
+          (sel.endChar === sel.startChar && sel.endChar === end)) {
+        for (const node of svgNodes(child)) {
+          node.classList.add("abc-gui-selected");
+          found = true;
         }
       }
     }
     return found;
   }
+
+  private *engravedElements(): IterableIterator<EngravedElement> {
+    const tune = this.lastTune as
+      | {
+          engraver?: {
+            staffgroups?: Array<{
+              voices?: Array<{ children?: EngravedElement[] }>;
+            }>;
+          };
+        }
+      | null;
+    const staffgroups = tune?.engraver?.staffgroups;
+    if (!Array.isArray(staffgroups)) return;
+    for (const group of staffgroups) {
+      for (const voice of group.voices ?? []) {
+        yield* voice.children ?? [];
+      }
+    }
+  }
+}
+
+function svgNodes(child: EngravedElement): Element[] {
+  if (child.elemset?.length) {
+    return Array.from(child.elemset).filter((node): node is Element => !!node?.classList);
+  }
+  return child.svgEl?.classList ? [child.svgEl] : [];
 }
 
 function classListToSelector(classes: string): string {

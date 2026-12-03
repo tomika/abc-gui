@@ -6,6 +6,7 @@ import { MidiPlayer } from "../src/render/midi-player.js";
 const RealSynth = abcjs.synth.CreateSynth;
 const buffers: Array<InstanceType<typeof RealSynth>> = [];
 const capturedTracks = new Map<InstanceType<typeof RealSynth>, NoteMapTrack[]>();
+const frames = new Map<number, FrameRequestCallback>();
 
 // Keep abcjs parsing, sequencing, tempo calculation and swing processing real.
 // Replace only Web Audio output and sample downloads so tests run offline.
@@ -22,6 +23,13 @@ class AudioContextStub {
 beforeEach(() => {
   buffers.length = 0;
   capturedTracks.clear();
+  frames.clear();
+  let frameId = 0;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frames.set(++frameId, callback);
+    return frameId;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
   vi.stubGlobal("window", {
     Promise,
     AudioContext: AudioContextStub,
@@ -48,6 +56,14 @@ beforeEach(() => {
     return synth;
   });
 });
+
+function drawFrameAt(seconds: number): void {
+  const clock = abcjs.synth.activeAudioContext() as unknown as AudioContextStub;
+  clock.currentTime = seconds;
+  const pending = [...frames.values()];
+  frames.clear();
+  for (const callback of pending) callback(seconds * 1000);
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -167,5 +183,45 @@ describe("header options in real abcjs synthesis", () => {
     player[action]();
     await loading;
     expect(buffer.start).not.toHaveBeenCalled();
+  });
+});
+
+describe("playback position", () => {
+  const value = 'Q:1/4=120\nM:4/4\nL:1/8\nK:C\n|:CDzEFGAB:|';
+  const first = value.indexOf("CDzE");
+
+  it("uses audio time for swing, rests, repeat passes and completion", async () => {
+    const position = vi.fn();
+    const ended = vi.fn();
+    const player = new MidiPlayer(position, ended);
+    await player.play(new AbcDocument(value).parsed()[0], { synthOptions: { swing: 65 } });
+    expect(position).toHaveBeenLastCalledWith([first]);
+    drawFrameAt(0.3);
+    expect(position).toHaveBeenLastCalledWith([first]);
+    drawFrameAt(0.33);
+    expect(position).toHaveBeenLastCalledWith([first + 1]);
+    drawFrameAt(0.5);
+    expect(position).toHaveBeenLastCalledWith([first + 2]);
+    drawFrameAt(2);
+    expect(position).toHaveBeenLastCalledWith([first]);
+    drawFrameAt(2.33);
+    expect(position).toHaveBeenLastCalledWith([first + 1]);
+    drawFrameAt(5);
+    expect(position).toHaveBeenLastCalledWith([]);
+    expect(ended).toHaveBeenCalledOnce();
+    expect(frames.size).toBe(0);
+  });
+
+  it.each(["stop", "invalidate"] as const)("starts on the selected note and clears on %s", async (action) => {
+    const position = vi.fn();
+    const ended = vi.fn();
+    const player = new MidiPlayer(position, ended);
+    await player.play(new AbcDocument(value).parsed()[0], { startChar: first + 1 });
+    expect(position).toHaveBeenLastCalledWith([first + 1]);
+    player[action]();
+    expect(position).toHaveBeenLastCalledWith([]);
+    expect(frames.size).toBe(0);
+    drawFrameAt(5);
+    expect(ended).not.toHaveBeenCalled();
   });
 });

@@ -22,6 +22,7 @@ interface MidiBufferLike {
   prime(): Promise<unknown>;
   start(): void;
   stop(): number;
+  getAudioBuffer(): AudioBuffer | undefined;
   seek(position: number, units?: "seconds" | "beats" | "percent"): void;
   getIsRunning(): boolean;
 }
@@ -30,6 +31,7 @@ interface SynthApi {
   synth?: {
     CreateSynth?: { new (): MidiBufferLike };
     supportsAudio?: () => boolean;
+    activeAudioContext?: () => AudioContext;
   };
 }
 
@@ -49,7 +51,13 @@ export class MidiPlayer {
   private audioContext: AudioContext | null = null;
   private preparedOptions: SynthOptions | null = null;
   private sourceTiming: SourceTiming[] = [];
+  private playbackFrame: number | null = null;
   private generation = 0;
+
+  constructor(
+    private readonly onPosition: (startChars: readonly number[]) => void = () => {},
+    private readonly onEnded: () => void = () => {}
+  ) {}
 
   /** Return true when the browser environment supports audio playback. */
   static isSupported(): boolean {
@@ -72,14 +80,7 @@ export class MidiPlayer {
   /** Called by the owner whenever the score is re-rendered. Any in-flight
    *  playback is aborted and the prepared buffer is invalidated. */
   invalidate(): void {
-    this.generation++;
-    if (this.buffer) {
-      try {
-        this.buffer.stop();
-      } catch {
-        /* ignore */
-      }
-    }
+    this.stop();
     this.buffer = null;
     this.preparedFor = null;
     this.preparedOptions = null;
@@ -93,6 +94,7 @@ export class MidiPlayer {
     if (!Synth) throw new Error("abcjs.synth.CreateSynth not available");
     const generation = ++this.generation;
     const synthOptions = opts.synthOptions ?? DEFAULT_SYNTH_OPTIONS;
+    this.clearPosition();
 
     // Stop any existing playback first; seeking before start() is the
     // abcjs-supported way to begin from an offset.
@@ -153,16 +155,18 @@ export class MidiPlayer {
     }
 
     const seconds = findEventSeconds(this.sourceTiming, opts.startChar);
-    if (seconds > 0) {
-      this.buffer.seek(seconds, "seconds");
-    } else {
-      this.buffer.seek(0, "seconds");
-    }
+    const duration = this.buffer.getAudioBuffer()?.duration ?? 0;
+    if (seconds >= duration) return;
+    this.buffer.seek(seconds, "seconds");
     this.buffer.start();
+    // abcjs can share its active audio context across multiple editors.
+    const clock = api.synth?.activeAudioContext?.() ?? this.audioContext;
+    this.trackPosition(clock, seconds, duration);
   }
 
   stop(): void {
     this.generation++;
+    this.clearPosition();
     if (this.buffer) {
       try {
         this.buffer.stop();
@@ -170,6 +174,41 @@ export class MidiPlayer {
         /* ignore */
       }
     }
+  }
+
+  private trackPosition(clock: AudioContext, offset: number, duration: number): void {
+    const notes = this.sourceTiming.filter((event) => event.isNote);
+    const startedAt = clock.currentTime;
+    let next = 0;
+    const update = () => {
+      const position = offset + (clock.currentTime - startedAt);
+      if (position >= duration) {
+        this.stop();
+        this.onEnded();
+        return;
+      }
+
+      const firstPending = next;
+      while (next < notes.length && notes[next].seconds <= position) next++;
+      if (next > firstPending) {
+        // A frame may span several notes. Show only the latest onset, along
+        // with any other voice that reaches a note or rest at the same time.
+        const onset = notes[next - 1].seconds;
+        const startChars: number[] = [];
+        for (let i = next - 1; i >= 0 && notes[i].seconds === onset; i--) {
+          startChars.push(notes[i].startChar);
+        }
+        this.onPosition(startChars);
+      }
+      this.playbackFrame = requestAnimationFrame(update);
+    };
+    update();
+  }
+
+  private clearPosition(): void {
+    if (this.playbackFrame !== null) cancelAnimationFrame(this.playbackFrame);
+    this.playbackFrame = null;
+    this.onPosition([]);
   }
 }
 
@@ -185,6 +224,7 @@ interface SourceTiming {
   startChar: number;
   endChar: number;
   seconds: number;
+  isNote: boolean;
 }
 
 function missingMeterMeasureTime(tune: unknown, options: SynthOptions): number | undefined {
@@ -225,11 +265,13 @@ function collectSourceTiming(
   tracks: NoteMapTrack[]
 ): SourceTiming[] {
   const multiplier = buffer.millisecondsPerMeasure / 1000 / buffer.meterSize;
-  const sounding = new Map<number, number>();
+  const sounding = new Map<number, number[]>();
   for (const track of tracks) {
     for (const note of track) {
       if (typeof note.startChar === "number") {
-        sounding.set(note.startChar, Math.min(sounding.get(note.startChar) ?? Infinity, note.start));
+        const starts = sounding.get(note.startChar) ?? [];
+        starts.push(note.start);
+        sounding.set(note.startChar, starts);
       }
     }
   }
@@ -237,31 +279,33 @@ function collectSourceTiming(
   for (const voice of sourceVoices(tune)) {
     let nextStart = buffer.flattened.totalDuration;
     for (let i = voice.length - 1; i >= 0; i--) {
-      const element = voice[i];
-      const timing = element.currentTrackWholeNotes;
-      const naturalStart = Array.isArray(timing) ? Math.min(...timing) : timing;
-      let start: number | undefined;
-      if (element.el_type === "note" && typeof naturalStart === "number") {
-        nextStart = naturalStart;
-        // Rests have no sound-map entry. Their native audio annotations still
-        // include the effective tempo, tempo changes, repeats and count-in.
-        start = sounding.get(element.startChar!) ?? naturalStart;
-      } else if (element.el_type === "bar") {
-        start = nextStart;
-      }
-      if (start !== undefined && typeof element.startChar === "number" && typeof element.endChar === "number") {
-        events.push({ startChar: element.startChar, endChar: element.endChar, seconds: Math.max(0, start * multiplier) });
+      const { el_type, startChar, endChar, currentTrackWholeNotes: timing } = voice[i];
+      if (el_type === "note" && timing !== undefined) {
+        const starts = Array.isArray(timing) ? [...timing].sort((a, b) => a - b) : [timing];
+        nextStart = starts[0];
+        if (startChar === undefined || endChar === undefined) continue;
+
+        const noteStarts = sounding.get(startChar);
+        for (const [index, naturalStart] of starts.entries()) {
+          const nextOccurrence = starts[index + 1] ?? Infinity;
+          let soundStart = Infinity;
+          for (const start of noteStarts ?? []) {
+            if (start >= naturalStart && start < nextOccurrence) soundStart = Math.min(soundStart, start);
+          }
+          // Rests and tied continuations have no sound-map entry. The
+          // flattener still annotates their location on each repeat pass.
+          const start = Number.isFinite(soundStart) ? soundStart : naturalStart;
+          events.push({ startChar, endChar, seconds: Math.max(0, start * multiplier), isNote: true });
+        }
+      } else if (el_type === "bar" && startChar !== undefined && endChar !== undefined) {
+        events.push({ startChar, endChar, seconds: Math.max(0, nextStart * multiplier), isNote: false });
       }
     }
   }
-  return events;
+  return events.sort((a, b) => a.seconds - b.seconds);
 }
 
 function findEventSeconds(events: SourceTiming[], startChar: number | undefined): number {
   if (typeof startChar !== "number") return 0;
-  let seconds = Infinity;
-  for (const ev of events) {
-    if (ev.startChar <= startChar && ev.endChar > startChar) seconds = Math.min(seconds, ev.seconds);
-  }
-  return Number.isFinite(seconds) ? seconds : 0;
+  return events.find((ev) => ev.startChar <= startChar && ev.endChar > startChar)?.seconds ?? 0;
 }
