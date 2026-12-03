@@ -64,6 +64,7 @@ In the browser via the IIFE bundle:
 **[Live demo](https://tomika.github.io/abc-gui/demo/)** — auto-deployed via GitHub Pages.
 
 Open [`demo/index.html`](./demo/index.html) locally after `npm run build` for an offline runnable demo.
+In VS Code, press **F5** to build the demo and open it in your default browser.
 The demo initializes theme from your system color-scheme preference (`prefers-color-scheme`), and shows a first-run splash screen built from `editor.getTutorialHtml()` (click the **Help** button to reopen).
 It also switches abcjs note naming to `germanAlphabet` while Hungarian UI is selected.
 
